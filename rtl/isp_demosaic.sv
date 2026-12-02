@@ -50,28 +50,32 @@ module isp_demosaic #(
     assign px     = w_busy ? wr_x : '0;
     assign py     = w_busy ? wr_y : '0;
 
-    // BLC and WB
-    logic [9:0]  blc;
-    logic [11:0] gain;
-    logic [21:0] prod;
-    logic [9:0]  wb;
-    assign blc  = (s_data > cfg_bl) ? s_data - cfg_bl : 10'd0;
-    assign gain = (!py[0] && !px[0]) ? cfg_gain_r : (py[0] && px[0]) ? cfg_gain_b : cfg_gain_g;
-    assign prod = blc * gain + 22'd128;
-    assign wb   = (prod[21:8] > 14'd1023) ? 10'd1023 : prod[17:8];
-
-    // write register: the WB result reaches the line buffer one clock after it is accepted
-    logic          wq_we;
-    logic [1:0]    wq_slot;
-    logic [AW-1:0] wq_addr;
-    logic [9:0]    wq_data;
+    // BLC and WB in two registered steps, so the input (often a FIFO's BRAM output) never
+    // drives the multiplier directly:
+    //   A: register the accepted pixel and its position
+    //   B: register (max(raw - BL, 0) * gain + 128) — maps onto the DSP48 output register
+    //   then clamp and write: the pixel is in the line buffer two clocks after it was accepted
+    logic          a_we, b_we;
+    logic [9:0]    a_data;
+    logic [1:0]    a_slot, b_slot, a_col;
+    logic [AW-1:0] a_addr, b_addr;
+    logic [21:0]   b_prod;
+    logic [9:0]    a_blc, wb;
+    logic [11:0]   a_gain;
     always_ff @(posedge clk) begin
-        if (rst) wq_we <= 1'b0;
-        else     wq_we <= wr_en;
-        wq_slot <= py[1:0];
-        wq_addr <= px[AW-1:0];
-        wq_data <= wb;
+        if (rst) begin a_we <= 1'b0; b_we <= 1'b0; end
+        else     begin a_we <= wr_en; b_we <= a_we; end
+        a_data <= s_data;
+        a_slot <= py[1:0];
+        a_addr <= px[AW-1:0];
+        a_col  <= (!py[0] && !px[0]) ? 2'd0 : (py[0] && px[0]) ? 2'd2 : 2'd1;
+        b_prod <= a_blc * a_gain + 22'd128;
+        b_slot <= a_slot;
+        b_addr <= a_addr;
     end
+    assign a_blc  = (a_data > cfg_bl) ? a_data - cfg_bl : 10'd0;
+    assign a_gain = (a_col == 2'd0) ? cfg_gain_r : (a_col == 2'd2) ? cfg_gain_b : cfg_gain_g;
+    assign wb     = (b_prod[21:8] > 14'd1023) ? 10'd1023 : b_prod[17:8];
 
     // ---------------- line buffers ----------------
     logic [AW-1:0] raddr;
@@ -81,18 +85,21 @@ module isp_demosaic #(
     for (genvar i = 0; i < 4; i++) begin : g_lb
         logic [9:0] mem [2**AW];
         always_ff @(posedge clk) begin
-            if (wq_we && wq_slot == 2'(i)) mem[wq_addr] <= wq_data;
+            if (b_we && b_slot == 2'(i)) mem[b_addr] <= wb;
             if (en) rd[i] <= mem[raddr];
         end
     end
 
     // ---------------- read side ----------------
-    // cm_x/cm_y: next pixel not yet in the line buffers = wr_x/wr_y one clock late
-    // (the clock the write register commits). Reads are allowed only behind this point.
-    logic [AW:0] cm_x, cm_y;
+    // cm_x/cm_y: next pixel not yet in the line buffers = wr_x/wr_y two clocks late
+    // (the clock the write pipeline commits). Reads are allowed only behind this point.
+    logic [AW:0] cm1_x, cm1_y, cm_x, cm_y;
     always_ff @(posedge clk) begin
-        if (rst || start) begin cm_x <= '0; cm_y <= '0; end
-        else              begin cm_x <= wr_x; cm_y <= wr_y; end
+        if (rst || start) begin cm1_x <= '0; cm1_y <= '0; cm_x <= '0; cm_y <= '0; end
+        else begin
+            cm1_x <= wr_x;  cm1_y <= wr_y;
+            cm_x  <= cm1_x; cm_y  <= cm1_y;
+        end
     end
 
     logic [AW:0] r_need, c_need, up_row, dn_row;
