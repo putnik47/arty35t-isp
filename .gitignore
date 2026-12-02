@@ -1,0 +1,11 @@
+out/
+__pycache__/
+*.pyc
+sim_build/
+results.xml
+*.vcd
+*.fst
+clockInfo.txt
+.Xil/
+*.jou
+*.log
