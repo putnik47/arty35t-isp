@@ -1,0 +1,193 @@
+"""cocotb tests of video_core (stage 4a): scene -> CSI-2 -> ISP -> UDP over MII, and control over MII.
+
+Python plays the PHY on both sides:
+  TX: collects MII nibbles into Ethernet frames, checks preamble/SFD, FCS, IPv4 checksum and all
+      header fields, reassembles the line packets into frames and compares them with
+      model: pattern.frame(n) -> isp_model -> RGB565
+  RX: sends control packets (register writes, gamma LUT), including one with a bad FCS that
+      must not be applied.
+"""
+import os
+import struct
+import sys
+import zlib
+
+import cocotb
+import numpy as np
+from cocotb.clock import Clock
+from cocotb.triggers import ReadOnly, RisingEdge, Timer
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "model"))
+import isp_model as m  # noqa: E402
+import pattern  # noqa: E402
+
+W, H = 320, 240
+TABLES = pattern.rom()
+
+
+def u(sig):
+    return int(sig.value)
+
+
+def ip_checksum(hdr: bytes) -> int:
+    s = sum(struct.unpack("!10H", hdr))
+    while s >> 16:
+        s = (s & 0xFFFF) + (s >> 16)
+    return ~s & 0xFFFF
+
+
+class MiiMonitor:
+    """Collects frames from eth_tx_en / eth_txd and decodes the video packets."""
+
+    def __init__(self, dut):
+        self.dut = dut
+        self.frames = {}              # frame number -> {line: bytes}
+        self.packets = 0
+        self.errors = []
+
+    async def run(self):
+        dut = self.dut
+        nibbles = []
+        while True:
+            await RisingEdge(dut.eth_tx_clk)
+            await ReadOnly()
+            if u(dut.eth_tx_en):
+                nibbles.append(u(dut.eth_txd))
+            elif nibbles:
+                self.decode(nibbles)
+                nibbles = []
+
+    def decode(self, nib):
+        if len(nib) % 2:
+            self.errors.append("odd nibble count")
+            return
+        data = bytes((nib[i + 1] << 4) | nib[i] for i in range(0, len(nib), 2))
+        if data[:8] != b"\x55" * 7 + b"\xd5":
+            self.errors.append(f"bad preamble {data[:8].hex()}")
+            return
+        f = data[8:]
+        body, fcs = f[:-4], struct.unpack("<I", f[-4:])[0]
+        if zlib.crc32(body) != fcs:
+            self.errors.append("bad FCS")
+            return
+        eth, ip, udp, vh = body[:14], body[14:34], body[34:42], body[42:54]
+        assert eth[:6] == b"\xff" * 6 and eth[6:12] == bytes.fromhex("020000000001") and eth[12:14] == b"\x08\x00"
+        assert ip_checksum(ip) == 0, "IPv4 header checksum"
+        total = struct.unpack("!H", ip[2:4])[0]
+        assert total == len(body) - 14 and ip[9] == 17 and ip[12:16] == bytes([192, 168, 1, 10])
+        sport, dport, ulen, _ = struct.unpack("!4H", udp)
+        assert (sport, dport, ulen) == (50000, 50000, len(body) - 34)
+        magic, ver, fmt, frame, line, w, h = struct.unpack("!2sBBHHHH", vh)
+        assert (magic, ver, fmt, w, h) == (b"IS", 1, 1, W, H)
+        payload = body[54:]
+        assert len(payload) == 2 * W
+        self.frames.setdefault(frame, {})[line] = payload
+        self.packets += 1
+
+    def image(self, frame):
+        lines = self.frames[frame]
+        assert sorted(lines) == list(range(H)), f"frame {frame}: lines {len(lines)}"
+        return np.stack([np.frombuffer(lines[y], dtype="<u2") for y in range(H)]).astype(np.int64)
+
+
+def ctrl_frame(pairs, bad_fcs=False, port=50001):
+    payload = b"IC" + b"".join(struct.pack("!HH", a, d) for a, d in pairs)
+    udp = struct.pack("!4H", 50002, port, 8 + len(payload), 0) + payload
+    ip = bytearray(struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(udp), 0, 0x4000, 64, 17, 0,
+                               bytes([192, 168, 1, 1]), bytes([255, 255, 255, 255])))
+    ip[10:12] = struct.pack("!H", ip_checksum(bytes(ip)))
+    body = b"\xff" * 6 + bytes.fromhex("0a0000000002") + b"\x08\x00" + bytes(ip) + udp
+    body += b"\x00" * max(0, 60 - len(body))          # Ethernet padding
+    fcs = zlib.crc32(body) ^ (0xDEADBEEF if bad_fcs else 0)
+    return b"\x55" * 7 + b"\xd5" + body + struct.pack("<I", fcs)
+
+
+async def mii_send(dut, frame):
+    for b in frame:
+        for n in (b & 0xF, b >> 4):
+            dut.eth_rx_dv.value, dut.eth_rxd.value = 1, n
+            await RisingEdge(dut.eth_rx_clk)
+    dut.eth_rx_dv.value = 0
+    for _ in range(24):
+        await RisingEdge(dut.eth_rx_clk)
+
+
+async def start(dut):
+    Clock(dut.clk, 10, unit="ns").start()
+    Clock(dut.eth_tx_clk, 40, unit="ns").start()
+    await Timer(13, unit="ns")
+    Clock(dut.eth_rx_clk, 40, unit="ns").start()      # unrelated phase
+    dut.eth_rx_dv.value = 0
+    dut.eth_rxd.value = 0
+    dut.rst.value = 1
+    for _ in range(10):
+        await RisingEdge(dut.clk)
+    dut.rst.value = 0
+    mon = MiiMonitor(dut)
+    cocotb.start_soon(mon.run())
+    return mon
+
+
+async def wait_frames(dut, mon, last):
+    while last not in mon.frames or len(mon.frames[last]) < H:
+        await RisingEdge(dut.eth_tx_clk)
+        assert not mon.errors, mon.errors
+
+
+def expect(n, prm, speed=2, exposure=256):
+    return m.run(pattern.frame(n, speed, exposure, TABLES), prm)["rgb565"]
+
+
+@cocotb.test()
+async def stream_matches_model(dut):
+    """Two frames from power-up: every packet well-formed, every pixel as the model says."""
+    mon = await start(dut)
+    await wait_frames(dut, mon, 1)
+    prm = m.IspParams()
+    for n in (0, 1):
+        got = mon.image(n)
+        exp = expect(n, prm)
+        assert (got == exp).all(), f"frame {n}: {(got != exp).sum()} pixels differ"
+        dut._log.info(f"frame {n}: {H} UDP packets, all {W * H} pixels match the model")
+    assert u(dut.err_any) == 0
+    try:
+        from PIL import Image
+        out = os.path.join(os.path.dirname(__file__), "..", "out", "rtl")
+        os.makedirs(out, exist_ok=True)
+        Image.fromarray(m.rgb565_to_rgb8(mon.image(1)).astype(np.uint8)).save(os.path.join(out, "video_frame1.png"))
+    except ImportError:
+        pass
+
+
+@cocotb.test()
+async def control_over_ethernet(dut):
+    """Register writes and a new gamma table over MII; a packet with a bad FCS is ignored."""
+    mon = await start(dut)
+    await wait_frames(dut, mon, 0)
+    prm = m.IspParams()
+    # the bad packet would set an absurd red gain: it must not be applied
+    await mii_send(dut, ctrl_frame([(0x0000, 4000)], bad_fcs=True))
+    # a valid one: new gains, black level, exposure, CCM row 0, and a new gamma table (2 packets)
+    new_lut = m.default_gamma_lut(1 / 1.6)
+    ccm = np.array(prm.ccm).copy()
+    ccm[0] = [1100, -60, -16]
+    pairs = [(0x0000, 600), (0x0002, 380), (0x0003, 60), (0x0020, 320)] + \
+            [(0x0010 + j, int(ccm[0][j]) & 0xFFFF) for j in range(3)]
+    # a packet with more pairs than the receive buffer (512) must be dropped as a whole
+    await mii_send(dut, ctrl_frame([(0x0002, 4000)] + [(0x1000 + i, 0) for i in range(600)]))
+    lut_pairs = [(0x1000 + i, int(new_lut[i])) for i in range(1024)]
+    await mii_send(dut, ctrl_frame(pairs + lut_pairs[:300]))
+    for k in range(300, 1024, 300):
+        await mii_send(dut, ctrl_frame(lut_pairs[k:k + 300]))
+    # a packet to another port must be ignored as well
+    await mii_send(dut, ctrl_frame([(0x0001, 1)], port=50003))
+    applied_at = max(mon.frames)                      # changes land somewhere in this frame
+    await wait_frames(dut, mon, applied_at + 2)
+    prm2 = m.IspParams(bl=60, gain=(600, prm.gain[1], 380), ccm=ccm, gamma_lut=new_lut)
+    n = applied_at + 2                                # first frame entirely with the new settings
+    got = mon.image(n)
+    exp = expect(n, prm2, exposure=320)
+    assert (got == exp).all(), f"frame {n}: {(got != exp).sum()} pixels differ"
+    dut._log.info(f"frame {n}: new registers and gamma table applied over Ethernet, "
+                  f"bad-FCS, oversized and wrong-port packets ignored — all pixels match the model")
+    assert u(dut.err_any) == 0

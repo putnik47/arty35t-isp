@@ -1,7 +1,7 @@
 """Build with Verilator and run the cocotb tests (WSL / Linux):
 
   python tb/run_tests.py              # all suites
-  python tb/run_tests.py isp          # one suite: isp | csi2
+  python tb/run_tests.py isp          # one suite: isp | csi2 | video
   python tb/run_tests.py --waves      # also dump an FST trace
 """
 import os
@@ -16,6 +16,9 @@ SUITES = {
     "isp":  ("isp_top", ISP, "test_isp"),
     "csi2": ("csi2_isp_top", ["csi2_pkg.sv", "csi2_rx.sv", "csi2_tx.sv", "pix_fifo.sv"] + ISP + ["csi2_isp_top.sv"],
              "test_csi2"),
+    "video": ("video_core", ["csi2_pkg.sv", "csi2_rx.sv", "csi2_tx.sv", "pix_fifo.sv"] + ISP +
+              ["csi2_isp_top.sv", "pattern_gen.sv", "async_fifo.sv", "udp_video_tx.sv", "eth_ctrl_rx.sv",
+               "video_core.sv"], "test_video"),
 }
 
 
@@ -28,7 +31,9 @@ def main():
         runner.build(
             sources=[os.path.join(RTL, f) for f in srcs],
             hdl_toplevel=top,
-            build_args=["-Wall", "-Wno-DECLFILENAME", "-Wno-UNUSEDSIGNAL", "--x-assign", "unique",
+            includes=[RTL],
+            parameters={"LINE_PERIOD": 6000} if name == "video" else {},
+            build_args=["-Wall", "-Wno-DECLFILENAME", "-Wno-UNUSEDSIGNAL", "-Wno-PINCONNECTEMPTY", "--x-assign", "unique",
                         "--x-initial", "unique"] + (["--trace-fst"] if waves else []),
             build_dir=os.path.join(HERE, "sim_build", name),
             waves=waves,
