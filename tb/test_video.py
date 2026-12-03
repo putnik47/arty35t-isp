@@ -263,4 +263,27 @@ async def frame_over_uart(dut):
     got = mon.image(n)
     assert (got == exp).all(), f"RAWQ frame {n}: {(got != exp).sum()} pixels differ"
     dut._log.info(f"frame {n}: a 160x120 frame shown 2x (Bayer quads repeated) — all pixels match")
+
+    # no tearing: three RAWQ frames back to back (as from the webcam); every output frame from now
+    # on must be exactly one of them (or the previous picture), never a mix of two
+    rng = np.random.default_rng(42)
+    smalls = [frames.make_raw(sc, H // 2, W // 2, 64, noise=2.0)[0] for sc in ("bars", "ramp", "checker")]
+    smalls[2] = np.clip(smalls[2] + rng.integers(-40, 40, smalls[2].shape), 0, 1023)
+    allowed = [exp] + [m.run(pattern.expose(pattern.fb_half_to_full(f), 256), m.IspParams())["rgb565"]
+                       for f in smalls]
+    first = max(mon.frames) + 1
+    for f in smalls:
+        ans = cocotb.start_soon(uart_recv_byte(dut, timeout_us=200000))
+        await uart_send(dut, uart_frame(f))
+        assert await ans == ord("K")
+    last = max(mon.frames) + 1
+    await wait_frames(dut, mon, last)
+    seen = []
+    for k in range(first, last + 1):
+        img = mon.image(k)
+        idx = [i for i, e in enumerate(allowed) if (img == e).all()]
+        assert idx, f"frame {k} is not any one input frame: torn (a mix of two buffers)"
+        seen.append(idx[0])
+    assert seen[-1] == 3, f"the last frame sent is not shown at the end: {seen}"
+    dut._log.info(f"triple buffering: output frames {first}..{last} show inputs {seen}, none torn")
     assert u(dut.err_any) == 0

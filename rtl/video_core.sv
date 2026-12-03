@@ -5,6 +5,7 @@
 //   0x0000..2 gain R/G/B (Q4.8)   0x0003 black level   0x0010..18 CCM (Q5.10, row-major)
 //   0x0020 exposure (Q8.8)        0x0021 scroll speed   0x0022 bit0 scene on, bit1 stream on
 //   0x0023 source: 0 test scene, 1 frame buffer (set automatically by the first good UART frame)
+//   0x0024 bit0: frame-synchronous output with the frame buffer (default on)
 //   0x1000..13FF gamma LUT entry (8 bit)
 // After reset the default registers and the default gamma table (1/2.2) are loaded.
 // UART at UART_BAUD (12 Mbaud, the FT2232H maximum): RAW10 frames from the laptop, see frame_loader.sv.
@@ -50,8 +51,21 @@ module video_core #(
     logic [15:0]  exposure;
     logic [8:0]   speed;
     logic [1:0]   enables;
+    logic         fb_sync;
+    logic [16:0]  frame_base;                // where the loader wrote the frame it just finished
     logic         source;
     logic         fb_we, frame_ok, frame_half, fb_half;
+    // triple buffering of 160x120 frames (3 x 19200 pixels): the loader always writes a buffer that
+    // is neither the newest complete one (front) nor the one being read out (disp)
+    logic [1:0]   front, disp, back;
+    logic         fb_new;
+    logic [16:0]  front_base, disp_base;
+    function automatic logic [16:0] buf_base(input logic [1:0] i);
+        return (i == 2'd0) ? 17'd0 : (i == 2'd1) ? 17'd19200 : 17'd38400;
+    endfunction
+    assign front_base = fb_half ? buf_base(front) : 17'd0;
+    assign disp = (disp_base == 17'd19200) ? 2'd1 : (disp_base == 17'd38400) ? 2'd2 : 2'd0;
+    assign back = (front != disp) ? 2'd3 - front - disp : ((front == 2'd2) ? 2'd0 : front + 1);
     logic [16:0]  fb_waddr;
     logic [9:0]   fb_wdata;
     logic         lut_we;
@@ -76,10 +90,17 @@ module video_core #(
             bl <= BL_DEFAULT;
             for (int i = 0; i < 9; i++) ccm[i] <= CCM_DEFAULT[i];
             exposure <= 16'd256; speed <= 9'd2; enables <= 2'b11; source <= 1'b0; fb_half <= 1'b0;
+            front <= 2'd0; fb_new <= 1'b0; fb_sync <= 1'b1;
             init_cnt <= '0; lut_we <= 1'b0; ctrl_seen <= 1'b0;
         end else begin
             lut_we <= 1'b0;
-            if (frame_ok) begin source <= 1'b1; fb_half <= frame_half; end
+            fb_new <= frame_ok;
+            if (frame_ok) begin
+                source  <= 1'b1;
+                fb_half <= frame_half;
+                // RAWQ: the buffer just written becomes the front
+                front   <= !frame_half ? 2'd0 : (frame_base == 17'd19200) ? 2'd1 : (frame_base == 17'd38400) ? 2'd2 : 2'd0;
+            end
             if (init_busy) begin
                 lut_we <= 1'b1; lut_waddr <= init_cnt[9:0]; lut_wdata <= GAMMA_ROM[init_cnt[9:0]];
                 init_cnt <= init_cnt + 1;
@@ -96,6 +117,7 @@ module video_core #(
                     16'h0021: speed <= (c_data[8:0] < 9'd384) ? c_data[8:0] : 9'd0;
                     16'h0022: enables <= c_data[1:0];
                     16'h0023: source <= c_data[0];
+                    16'h0024: fb_sync <= c_data[0];
                     default: if (c_addr >= 16'h0010 && c_addr <= 16'h0018) ccm[4'(c_addr - 16'h0010)] <= c_data;
                 endcase
             end
@@ -110,8 +132,8 @@ module video_core #(
     uart_rx #(.CLK_HZ(100_000_000), .BAUD(UART_BAUD)) u_urx (.clk, .rst, .rxd(uart_rxd), .valid(u_valid), .data(u_data), .frame_err(u_ferr));
     uart_tx #(.CLK_HZ(100_000_000), .BAUD(UART_BAUD)) u_utx (.clk, .rst, .valid(t_valid), .ready(t_ready), .data(t_data), .txd(uart_txd));
     frame_loader #(.NPIX(W * H)) u_load (
-        .clk, .rst, .rx_valid(u_valid), .rx_data(u_data), .tx_valid(t_valid), .tx_ready(t_ready), .tx_data(t_data),
-        .fb_we, .fb_waddr, .fb_wdata, .frame_ok, .frame_half, .cnt_ok(), .cnt_bad()
+        .clk, .rst, .half_base(buf_base(back)), .rx_valid(u_valid), .rx_data(u_data), .tx_valid(t_valid), .tx_ready(t_ready), .tx_data(t_data),
+        .fb_we, .fb_waddr, .fb_wdata, .frame_ok, .frame_half, .frame_base, .cnt_ok(), .cnt_bad()
     );
 
     // ---- sensor -> CSI-2 -> ISP ----
@@ -120,7 +142,8 @@ module video_core #(
     pattern_gen u_gen (
         .clk, .rst, .cfg_enable(enables[0] && !init_busy), .cfg_line_period(16'(LINE_PERIOD)),
         .cfg_vblank_lines(8'(VBLANK)), .cfg_speed(speed), .cfg_exposure(exposure),
-        .cfg_source(source), .cfg_fb_half(fb_half), .fb_we, .fb_waddr, .fb_wdata,
+        .cfg_source(source), .cfg_fb_half(fb_half), .cfg_fb_base(front_base), .cfg_fb_sync(fb_sync),
+        .fb_new, .fb_we, .fb_waddr, .fb_wdata, .cur_base(disp_base),
         .m_valid(g_valid), .m_ready(g_ready), .m_data(g_data), .m_sof(g_sof), .m_eol(g_eol),
         .frame_count()
     );

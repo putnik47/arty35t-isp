@@ -14,11 +14,13 @@ module frame_loader #(
     input  logic        tx_ready,
     output logic [7:0]  tx_data,
 
+    input  logic [16:0] half_base,           // where a RAWQ frame goes (the back buffer)
     output logic        fb_we,
     output logic [16:0] fb_waddr,
     output logic [9:0]  fb_wdata,
     output logic        frame_ok,            // pulse: a complete frame with a good sum
     output logic        frame_half,          // with frame_ok: the frame was 160x120 (RAWQ)
+    output logic [16:0] frame_base,          // with frame_ok: where the frame was written
     output logic [15:0] cnt_ok, cnt_bad
 );
     localparam int NBYTES = NPIX / 4 * 5;
@@ -73,7 +75,9 @@ module frame_loader #(
                                 half <= (rx_data == "Q");
                                 last <= (rx_data == "Q") ? 17'(NBYTES / 4 - 1) : 17'(NBYTES - 1);
                                 st <= L_DATA; n <= '0; g <= '0; sum <= '0;
-                                fb_waddr <= '1;                  // first write goes to address 0
+                                // first write goes to the base: 0 for RAWF, the back buffer for RAWQ
+                                fb_waddr   <= ((rx_data == "Q") ? half_base : 17'd0) - 17'd1;
+                                frame_base <= (rx_data == "Q") ? half_base : 17'd0;
                             end
                             mi <= mi + 1;
                         end else begin
