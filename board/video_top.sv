@@ -1,5 +1,6 @@
 // Arty A7-35T top for stage 4a: moving test scene -> CSI-2 -> ISP -> UDP video over the on-board
 // 10/100 PHY (MII). PHY clocking and reset as in github.com/putnik47/arty35t-eth.
+// UART at 4 Mbaud: RAW10 frames from the laptop (host/send_uart.py).
 // LEDs: LD4 heartbeat, LD5 PHY clock locked, LD6 toggles on every applied control write,
 //       LD7 error (CSI-2 ECC/CRC, FIFO overflow, ISP line length, UDP line alignment).
 module video_top (
@@ -13,6 +14,8 @@ module video_top (
     input  logic       eth_tx_clk,
     output logic       eth_tx_en,
     output logic [3:0] eth_txd,
+    input  logic       uart_txd_in,          // Digilent naming: data from the PC
+    output logic       uart_rxd_out,         // data to the PC
     output logic [3:0] led
 );
     logic clk25, locked, phy_rstn;
@@ -33,6 +36,7 @@ module video_top (
     video_core u_core (
         .clk(CLK100MHZ), .rst, .eth_tx_clk, .eth_rx_clk,
         .eth_tx_en, .eth_txd, .eth_rx_dv, .eth_rxd,
+        .uart_rxd(uart_txd_in), .uart_txd(uart_rxd_out),
         .st_frames, .st_sum_y, .err_any(err), .ctrl_seen(seen)
     );
 

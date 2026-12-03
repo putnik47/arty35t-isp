@@ -18,6 +18,8 @@ from cocotb.clock import Clock
 from cocotb.triggers import ReadOnly, RisingEdge, Timer
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "model"))
+import csi2  # noqa: E402
+import frames  # noqa: E402
 import isp_model as m  # noqa: E402
 import pattern  # noqa: E402
 
@@ -119,6 +121,7 @@ async def start(dut):
     Clock(dut.eth_rx_clk, 40, unit="ns").start()      # unrelated phase
     dut.eth_rx_dv.value = 0
     dut.eth_rxd.value = 0
+    dut.uart_rxd.value = 1
     dut.rst.value = 1
     for _ in range(10):
         await RisingEdge(dut.clk)
@@ -190,4 +193,59 @@ async def control_over_ethernet(dut):
     assert (got == exp).all(), f"frame {n}: {(got != exp).sum()} pixels differ"
     dut._log.info(f"frame {n}: new registers and gamma table applied over Ethernet, "
                   f"bad-FCS, oversized and wrong-port packets ignored — all pixels match the model")
+    assert u(dut.err_any) == 0
+
+
+UART_BIT_NS = 40          # UART_CPB = 4 in simulation (25 = 4 Mbaud on the board)
+
+
+def uart_frame(raw, bad_sum=False):
+    data = bytes(b for row in raw for b in csi2.pack_raw10(row))
+    s = (sum(data) + (1 if bad_sum else 0)) & 0xFFFF
+    return b"RAWF" + data + struct.pack("<H", s)
+
+
+async def uart_send(dut, payload):
+    for b in payload:
+        for bit in [0] + [(b >> i) & 1 for i in range(8)] + [1]:
+            dut.uart_rxd.value = bit
+            await Timer(UART_BIT_NS, unit="ns")
+
+
+async def uart_recv_byte(dut, timeout_us=2000):
+    """One byte from uart_txd (8N1, sampled mid-bit)."""
+    t = 0
+    while u(dut.uart_txd) == 1:
+        await Timer(UART_BIT_NS // 4, unit="ns")
+        t += UART_BIT_NS // 4
+        assert t < timeout_us * 1000, "no answer on the UART"
+    await Timer(UART_BIT_NS + UART_BIT_NS // 2, unit="ns")
+    v = 0
+    for i in range(8):
+        v |= u(dut.uart_txd) << i
+        await Timer(UART_BIT_NS, unit="ns")
+    return v
+
+
+@cocotb.test()
+async def frame_over_uart(dut):
+    """A RAW10 frame from the 'laptop' over UART -> frame buffer -> CSI-2 -> ISP -> UDP, bit-exact.
+    A frame with a wrong checksum is answered with 'E'."""
+    mon = await start(dut)
+    raw, _ = frames.make_raw("bars", H, W, 64, noise=2.0)
+    ans = cocotb.start_soon(uart_recv_byte(dut, timeout_us=60000))
+    await uart_send(dut, uart_frame(raw))
+    assert await ans == ord("K"), "board did not answer K"
+    k_frame = max(mon.frames) if mon.frames else 0
+    n = k_frame + 2                                   # the first frame read entirely from the buffer
+    await wait_frames(dut, mon, n)
+    exp = m.run(pattern.expose(raw, 256), m.IspParams())["rgb565"]
+    got = mon.image(n)
+    assert (got == exp).all(), f"frame {n}: {(got != exp).sum()} pixels differ"
+    dut._log.info(f"frame {n}: the frame sent over UART came out of the ISP over UDP — all pixels match")
+
+    ans = cocotb.start_soon(uart_recv_byte(dut, timeout_us=60000))
+    await uart_send(dut, uart_frame(raw, bad_sum=True))
+    assert await ans == ord("E"), "a bad checksum was not reported"
+    dut._log.info("frame with a wrong checksum answered with E")
     assert u(dut.err_any) == 0

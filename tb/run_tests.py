@@ -18,7 +18,7 @@ SUITES = {
              "test_csi2"),
     "video": ("video_core", ["csi2_pkg.sv", "csi2_rx.sv", "csi2_tx.sv", "pix_fifo.sv"] + ISP +
               ["csi2_isp_top.sv", "pattern_gen.sv", "async_fifo.sv", "udp_video_tx.sv", "eth_ctrl_rx.sv",
-               "video_core.sv"], "test_video"),
+               "uart.sv", "frame_loader.sv", "video_core.sv"], "test_video"),
 }
 
 
@@ -32,9 +32,10 @@ def main():
             sources=[os.path.join(RTL, f) for f in srcs],
             hdl_toplevel=top,
             includes=[RTL],
-            parameters={"LINE_PERIOD": 6000} if name == "video" else {},
+            parameters={"LINE_PERIOD": 6000, "UART_CPB": 4} if name == "video" else {},
             build_args=["-Wall", "-Wno-DECLFILENAME", "-Wno-UNUSEDSIGNAL", "-Wno-PINCONNECTEMPTY", "--x-assign", "unique",
-                        "--x-initial", "unique"] + (["--trace-fst"] if waves else []),
+                        "--x-initial", "unique"] + (["--trace-fst"] if waves else [])
+                       + (["--public-flat-rw"] if "--debug" in sys.argv else []),
             build_dir=os.path.join(HERE, "sim_build", name),
             waves=waves,
             always=True,

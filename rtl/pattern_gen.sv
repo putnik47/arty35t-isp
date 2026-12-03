@@ -1,7 +1,9 @@
 // Moving test scene in the sensor domain (RAW10 RGGB, 320x240), bit-exact with model/pattern.py.
 // Paced like a real sensor: one line every cfg_line_period clocks, cfg_vblank_lines idle lines
 // after each frame (CSI-2 has no flow control, so the source must not run ahead of the network).
-// Speed and exposure are latched at the start of each frame.
+// Second source: a frame buffer (one 320x240 RAW10 frame in BRAM, written through fb_* by the
+// UART loader), selected with cfg_source; same pacing and exposure. Speed, exposure and source
+// are latched at the start of each frame.
 module pattern_gen (
     input  logic        clk,
     input  logic        rst,
@@ -10,6 +12,10 @@ module pattern_gen (
     input  logic [7:0]  cfg_vblank_lines,
     input  logic [8:0]  cfg_speed,           // pixels per frame, < 384
     input  logic [15:0] cfg_exposure,        // Q8.8, 256 = 1.0
+    input  logic        cfg_source,          // 0: test scene, 1: frame buffer
+    input  logic        fb_we,
+    input  logic [16:0] fb_waddr,
+    input  logic [9:0]  fb_wdata,
 
     output logic        m_valid,
     input  logic        m_ready,
@@ -42,6 +48,15 @@ module pattern_gen (
     logic [8:0]  spd;
     logic [15:0] expo;
     logic        adv;                         // a pixel is produced this clock
+    logic        src;                         // latched cfg_source
+    logic [16:0] ra;                          // frame-buffer read address = y * W + x
+    logic        en;                          // the output pipeline advances
+
+    // ---- frame buffer ----
+    logic [9:0]  fb [W * H];
+    logic [9:0]  fbq;
+    always_ff @(posedge clk) if (fb_we) fb[fb_waddr] <= fb_wdata;
+    always_ff @(posedge clk) if (en) fbq <= fb[ra];             // stage 1, next to v1
 
     // ---- pixel value for (x, y) ----
     logic [2:0]  tx;
@@ -63,12 +78,14 @@ module pattern_gen (
         endcase
     end
     // ---- 3-stage pipeline: ROM lookup -> exposure multiply (DSP) -> clamp; stalls as a whole ----
-    logic        en, val1, val2, sof1, eol1, sof2, eol2;
+    logic        val1, val2, sof1, eol1, sof2, eol2;
     logic [9:0]  v1;
     logic [25:0] p2;
     assign en  = !m_valid || m_ready;
     assign adv = active && en;
-    assign s   = (v1 > BL) ? v1 - BL : 10'd0;
+    logic [9:0] v1s;
+    assign v1s = src ? fbq : v1;
+    assign s   = (v1s > BL) ? v1s - BL : 10'd0;
     assign p   = s * expo;
     assign pix = (p2[25:8] > 18'(1023 - 64)) ? 10'd1023 : BL + p2[17:8];
 
@@ -100,7 +117,8 @@ module pattern_gen (
                     if (line == 0) begin                       // frame start: latch settings
                         spd  <= cfg_speed;
                         expo <= cfg_exposure;
-                        ty <= '0; iy <= '0; y <= '0;
+                        src  <= cfg_source;
+                        ty <= '0; iy <= '0; y <= '0; ra <= '0;
                     end
                     active <= 1'b1;
                     x  <= '0;
@@ -118,6 +136,7 @@ module pattern_gen (
 
             if (adv) begin
                 sx      <= (sx == 9'(SCENE_W - 1)) ? '0 : sx + 1;
+                ra      <= ra + 1;
                 if (x == 9'(W - 1)) begin
                     active <= 1'b0;
                     y <= y + 1;

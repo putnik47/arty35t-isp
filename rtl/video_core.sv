@@ -4,14 +4,17 @@
 // Register map (16-bit address, 16-bit data), written by UDP packets to port 50001:
 //   0x0000..2 gain R/G/B (Q4.8)   0x0003 black level   0x0010..18 CCM (Q5.10, row-major)
 //   0x0020 exposure (Q8.8)        0x0021 scroll speed   0x0022 bit0 scene on, bit1 stream on
+//   0x0023 source: 0 test scene, 1 frame buffer (set automatically by the first good UART frame)
 //   0x1000..13FF gamma LUT entry (8 bit)
 // After reset the default registers and the default gamma table (1/2.2) are loaded.
+// UART (UART_CPB clocks per bit, 25 = 4 Mbaud): RAW10 frames from the laptop, see frame_loader.sv.
 // rst is used both by the reset synchronisers of the PHY clock domains (asynchronously) and
 // synchronously in the system domain: intended.
 /* verilator lint_off SYNCASYNCNET */
 module video_core #(
     parameter int LINE_PERIOD = 13333,       // 100 MHz / (30 fps * 250 lines)
-    parameter int VBLANK      = 10
+    parameter int VBLANK      = 10,
+    parameter int UART_CPB    = 25           // 100 MHz / 25 = 4 Mbaud
 ) (
     input  logic        clk,                 // 100 MHz
     input  logic        rst,
@@ -21,6 +24,8 @@ module video_core #(
     output logic [3:0]  eth_txd,
     input  logic        eth_rx_dv,
     input  logic [3:0]  eth_rxd,
+    input  logic        uart_rxd,            // from the FT2232H (laptop -> board)
+    output logic        uart_txd,
 
     output logic [15:0] st_frames,           // ISP statistics, for the status LEDs / later AE
     output logic [31:0] st_sum_y,
@@ -45,6 +50,10 @@ module video_core #(
     logic [15:0]  exposure;
     logic [8:0]   speed;
     logic [1:0]   enables;
+    logic         source;
+    logic         fb_we, frame_ok;
+    logic [16:0]  fb_waddr;
+    logic [9:0]   fb_wdata;
     logic         lut_we;
     logic [9:0]   lut_waddr;
     logic [7:0]   lut_wdata;
@@ -66,10 +75,11 @@ module video_core #(
             gain_r <= GAIN_R_DEFAULT; gain_g <= GAIN_G_DEFAULT; gain_b <= GAIN_B_DEFAULT;
             bl <= BL_DEFAULT;
             for (int i = 0; i < 9; i++) ccm[i] <= CCM_DEFAULT[i];
-            exposure <= 16'd256; speed <= 9'd2; enables <= 2'b11;
+            exposure <= 16'd256; speed <= 9'd2; enables <= 2'b11; source <= 1'b0;
             init_cnt <= '0; lut_we <= 1'b0; ctrl_seen <= 1'b0;
         end else begin
             lut_we <= 1'b0;
+            if (frame_ok) source <= 1'b1;
             if (init_busy) begin
                 lut_we <= 1'b1; lut_waddr <= init_cnt[9:0]; lut_wdata <= GAMMA_ROM[init_cnt[9:0]];
                 init_cnt <= init_cnt + 1;
@@ -85,6 +95,7 @@ module video_core #(
                     16'h0020: exposure <= c_data;
                     16'h0021: speed <= (c_data[8:0] < 9'd384) ? c_data[8:0] : 9'd0;
                     16'h0022: enables <= c_data[1:0];
+                    16'h0023: source <= c_data[0];
                     default: if (c_addr >= 16'h0010 && c_addr <= 16'h0018) ccm[4'(c_addr - 16'h0010)] <= c_data;
                 endcase
             end
@@ -93,12 +104,23 @@ module video_core #(
     logic [143:0] ccm_flat;
     always_comb for (int i = 0; i < 9; i++) ccm_flat[16 * i +: 16] = ccm[i];
 
+    // ---- UART: frames from the laptop ----
+    logic       u_valid, t_valid, t_ready, u_ferr;
+    logic [7:0] u_data, t_data;
+    uart_rx #(.CPB(UART_CPB)) u_urx (.clk, .rst, .rxd(uart_rxd), .valid(u_valid), .data(u_data), .frame_err(u_ferr));
+    uart_tx #(.CPB(UART_CPB)) u_utx (.clk, .rst, .valid(t_valid), .ready(t_ready), .data(t_data), .txd(uart_txd));
+    frame_loader #(.NPIX(W * H)) u_load (
+        .clk, .rst, .rx_valid(u_valid), .rx_data(u_data), .tx_valid(t_valid), .tx_ready(t_ready), .tx_data(t_data),
+        .fb_we, .fb_waddr, .fb_wdata, .frame_ok, .cnt_ok(), .cnt_bad()
+    );
+
     // ---- sensor -> CSI-2 -> ISP ----
     logic        g_valid, g_ready, g_sof, g_eol;
     logic [9:0]  g_data;
     pattern_gen u_gen (
         .clk, .rst, .cfg_enable(enables[0] && !init_busy), .cfg_line_period(16'(LINE_PERIOD)),
         .cfg_vblank_lines(8'(VBLANK)), .cfg_speed(speed), .cfg_exposure(exposure),
+        .cfg_source(source), .fb_we, .fb_waddr, .fb_wdata,
         .m_valid(g_valid), .m_ready(g_ready), .m_data(g_data), .m_sof(g_sof), .m_eol(g_eol),
         .frame_count()
     );

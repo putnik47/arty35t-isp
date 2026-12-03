@@ -7,7 +7,7 @@ set out  $root/out/board
 file mkdir $out
 
 set rtl {csi2_pkg.sv csi2_rx.sv csi2_tx.sv pix_fifo.sv isp_demosaic.sv isp_color.sv isp_top.sv
-         csi2_isp_top.sv pattern_gen.sv async_fifo.sv udp_video_tx.sv eth_ctrl_rx.sv video_core.sv}
+         csi2_isp_top.sv pattern_gen.sv async_fifo.sv udp_video_tx.sv eth_ctrl_rx.sv uart.sv frame_loader.sv video_core.sv}
 read_verilog -sv [lmap f $rtl {string cat $root/rtl/ $f}]
 read_verilog [list $here/clk_25m_gen.v $here/reset_gen.v]
 read_verilog -sv $here/video_top.sv
