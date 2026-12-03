@@ -2,13 +2,14 @@
 
 An endoscope-style video pipeline on the Digilent **Arty A7-35T**: an image signal processor (ISP)
 in SystemVerilog, verified bit for bit against a Python reference, with a MIPI CSI-2 protocol layer
-in front of it, and network streaming to a PC as the next stage.
+in front of it. It runs on the board: a laptop webcam goes in over UART, live video comes out over Ethernet.
 
 ```
-[sensor emulator]─RAW10─►[CSI-2 RX]─pixels─►[ISP]─RGB565─►[frame writer]─►DDR3─►[UDP streamer]─►Ethernet─►PC
- frame from DDR3           ECC, CRC,          BLC, WB, demosaic,                                      live window
- or generator              RAW10 unpack       CCM, statistics, gamma                                  + check vs model
- CPU (VexRiscv, C): registers, white balance, colour matrix, gamma table, auto exposure loop
+laptop webcam / photo ─► sensor model (Python) ─RAW10─► UART 12 Mbaud ─► frame buffer (BRAM) ─┐
+                                                        moving test scene (pattern_gen) ──────┤
+                                                                                              ▼
+ Linux PC: viewer ◄─ Ethernet ◄─ UDP, one line per packet ◄─ ISP ◄─ FIFO ◄─ CSI-2 RX ◄─ CSI-2 TX
+ sliders ─────────► UDP register writes ─► white balance, black level, colour matrix, gamma, exposure
 ```
 
 ![original scene | RAW mosaic from the simulated sensor | ISP output from the RTL simulation](docs/img/checker_pipeline.png)
@@ -23,9 +24,10 @@ to the Python model.*
 |---|---|
 | 1. Python reference model and test frames | done |
 | 2. RTL ISP, cocotb + Verilator, bit-exact | done |
-| 3. MIPI CSI-2 protocol layer (packets, ECC, CRC, RAW10) | done (simulation) |
-| 4. On the board: DDR3 → ISP → UDP → live video on the PC | next |
-| 5. Measurements, video | planned |
+| 3. MIPI CSI-2 protocol layer (packets, ECC, CRC, RAW10) | done |
+| 4. On the board: live video over Ethernet, webcam over UART, sliders | done |
+| Auto exposure loop (CPU), longer clips from DDR3 | not started |
+| 5. Latency measurement, demo video | planned |
 
 ## ISP
 
@@ -79,6 +81,36 @@ Reference `model/csi2.py`: header ECC (per-bit syndromes checked against the tab
 specification), CRC-16 (both payload examples from the specification), RAW10 packing and an
 event-exact reference receiver.
 
+## On the board
+
+`board/video_top.sv`, no CPU. The CSI-2 transmitter and receiver are both inside the FPGA: there is no
+MIPI sensor and no D-PHY.
+
+| | |
+|---|---|
+| Webcam → board | 160×120 RAW10 over UART at 12 Mbaud: 28.4 fps average, 55,969 frames accepted, 1 without an answer (right after programming the FPGA) |
+| 320×240 frames | about 10 fps over the same link |
+| Output | 320×240 RGB565, one UDP packet per line over the on-board 100 Mbit PHY |
+| Resources | 1676 LUT, 1762 FF, 36.5 BRAM tiles (about 30 for the frame buffer), 11 DSP |
+| Timing | 100 MHz, WNS +1.03 ns |
+
+This build does not read the luma histogram, so Vivado removes it; the ISP table above includes it.
+
+- **UART** (`uart.sv`): 12 Mbaud from 100 MHz is 8.33 clocks per bit, so the bit clock is a phase accumulator,
+  the idea of the DDS in [dds_sin_uvm](https://github.com/putnik47/dds_sin_uvm) without the sine table.
+- **Frame buffer**: three 160×120 buffers, switched only between frames, so a frame is never a mix of two.
+  The output starts a frame when a new one has arrived. 160×120 is shown 2× by repeating whole RGGB quads.
+  320×240 frames have a single buffer and can tear.
+- **Control** (`eth_ctrl_rx.sv`): register writes take effect only after the frame's FCS has been checked.
+  They are not aligned to the video frame, so one frame can show a mix of old and new settings.
+
+```
+vivado -mode batch -source board/build_video.tcl
+vivado -mode batch -source board/program_fpga.tcl -tclargs out/board/video_top.bit
+python host/send_uart.py --camera                  # laptop, USB to the board (or a photo / video file)
+python3 host/viewer.py                             # Linux PC, Ethernet to the board (setup in the file)
+```
+
 ## Verification
 
 - **Reference model** `model/isp_model.py` — integer numpy, one function per stage. It is itself checked
@@ -96,6 +128,10 @@ event-exact reference receiver.
   virtual channel and another data type — every emitted pixel, `sof`/`eol`, line CRC flag and counter
   matches the reference receiver; three frames end to end (TX → RX → FIFO → ISP) bit-exact; a stalled
   consumer raises the FIFO overflow flag.
+- **Whole path** `tb/test_video.py`: Python plays the Ethernet PHY and the laptop. Every UDP packet is checked
+  (FCS, IPv4 checksum, headers) and the frames match the model bit for bit, for the test scene and for frames
+  sent over UART at the real 12 Mbaud bit time. Damaged control packets are ignored, and frames sent back to
+  back never come out mixed.
 - **Mutation check** `tb/mutation_test.sh` — injects 16 known bugs one at a time and confirms each makes the
   tests fail: ISP (rounding, border mirroring, CCM clamp, a BRAM read that ignores a stall, two read/write
   races on the line buffers, histogram counting) and CSI-2 (a wrong ECC tap, non-reflected CRC, ECC that
@@ -107,7 +143,7 @@ event-exact reference receiver.
 ```
 python -m pytest model -q                          # model self-checks (Windows or Linux)
 python model/run_model.py --scene checker          # images + RTL vectors in out/
-python tb/run_tests.py [isp|csi2]                  # RTL tests (Linux/WSL: cocotb, Verilator)
+python tb/run_tests.py [isp|csi2|video]            # RTL tests (Linux/WSL: cocotb, Verilator)
 bash tb/mutation_test.sh                           # testbench mutation check
 vivado -mode batch -source synth_isp.tcl -tclargs csi2_isp_top   # resources and timing
 ```
