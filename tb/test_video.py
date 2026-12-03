@@ -200,9 +200,11 @@ UART_BIT_PS = 83_333      # 12 Mbaud, as on the board: 8.33 clocks per bit (frac
 
 
 def uart_frame(raw, bad_sum=False):
+    """RAWF for 320x240, RAWQ for 160x120 (shown 2x by the board)."""
     data = bytes(b for row in raw for b in csi2.pack_raw10(row))
     s = (sum(data) + (1 if bad_sum else 0)) & 0xFFFF
-    return b"RAWF" + data + struct.pack("<H", s)
+    magic = b"RAWQ" if raw.shape == (H // 2, W // 2) else b"RAWF"
+    return magic + data + struct.pack("<H", s)
 
 
 async def uart_send(dut, payload):
@@ -249,4 +251,16 @@ async def frame_over_uart(dut):
     await uart_send(dut, uart_frame(raw, bad_sum=True))
     assert await ans == ord("E"), "a bad checksum was not reported"
     dut._log.info("frame with a wrong checksum answered with E")
+
+    # a 160x120 frame (RAWQ): the board repeats Bayer quads to fill 320x240
+    small, _ = frames.make_raw("checker", H // 2, W // 2, 64, noise=2.0)
+    ans = cocotb.start_soon(uart_recv_byte(dut, timeout_us=200000))
+    await uart_send(dut, uart_frame(small))
+    assert await ans == ord("K"), "board did not answer K to RAWQ"
+    n = max(mon.frames) + 2
+    await wait_frames(dut, mon, n)
+    exp = m.run(pattern.expose(pattern.fb_half_to_full(small), 256), m.IspParams())["rgb565"]
+    got = mon.image(n)
+    assert (got == exp).all(), f"RAWQ frame {n}: {(got != exp).sum()} pixels differ"
+    dut._log.info(f"frame {n}: a 160x120 frame shown 2x (Bayer quads repeated) — all pixels match")
     assert u(dut.err_any) == 0

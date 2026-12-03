@@ -13,6 +13,7 @@ module pattern_gen (
     input  logic [8:0]  cfg_speed,           // pixels per frame, < 384
     input  logic [15:0] cfg_exposure,        // Q8.8, 256 = 1.0
     input  logic        cfg_source,          // 0: test scene, 1: frame buffer
+    input  logic        cfg_fb_half,         // frame buffer holds 160x120: show it 2x (Bayer quads repeated)
     input  logic        fb_we,
     input  logic [16:0] fb_waddr,
     input  logic [9:0]  fb_wdata,
@@ -49,7 +50,18 @@ module pattern_gen (
     logic [15:0] expo;
     logic        adv;                         // a pixel is produced this clock
     logic        src;                         // latched cfg_source
-    logic [16:0] ra;                          // frame-buffer read address = y * W + x
+    logic [16:0] ra;                          // frame-buffer read address for (x, y)
+    logic        half;                        // latched cfg_fb_half
+
+    // full: y * 320 + x; half: source (2*(x/4) + x%2, 2*(y/4) + y%2) in a 160-wide frame
+    function automatic logic [16:0] fb_addr(input logic [8:0] px, input logic [7:0] py, input logic hf);
+        logic [7:0] qx;                       // 0..159
+        logic [6:0] qy;                       // 0..119
+        if (!hf) return 17'({py, 8'd0}) + 17'({py, 6'd0}) + 17'(px);
+        qx = {px[8:2], px[0]};
+        qy = {py[7:2], py[0]};
+        return 17'({qy, 7'd0}) + 17'({qy, 5'd0}) + 17'(qx);
+    endfunction
     logic        en;                          // the output pipeline advances
 
     // ---- frame buffer ----
@@ -118,10 +130,12 @@ module pattern_gen (
                         spd  <= cfg_speed;
                         expo <= cfg_exposure;
                         src  <= cfg_source;
-                        ty <= '0; iy <= '0; y <= '0; ra <= '0;
+                        half <= cfg_fb_half;
+                        ty <= '0; iy <= '0; y <= '0;
                     end
                     active <= 1'b1;
                     x  <= '0;
+                    ra <= fb_addr(9'd0, (line == 0) ? 8'd0 : y, (line == 0) ? cfg_fb_half : half);
                     sx <= scroll;
                 end
                 if (line == 9'(H) + 9'(cfg_vblank_lines) - 1) begin
@@ -136,7 +150,7 @@ module pattern_gen (
 
             if (adv) begin
                 sx      <= (sx == 9'(SCENE_W - 1)) ? '0 : sx + 1;
-                ra      <= ra + 1;
+                ra      <= fb_addr(x + 1, y, half);
                 if (x == 9'(W - 1)) begin
                     active <= 1'b0;
                     y <= y + 1;

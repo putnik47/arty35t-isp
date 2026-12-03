@@ -69,6 +69,16 @@ def expose(raw, exposure):
     return np.minimum(BL + ((s * exposure) >> 8), 1023)
 
 
+def fb_half_to_full(fb):
+    """The board's 2x upscale of a 160x120 RAW10 frame to 320x240, in the Bayer domain:
+    each 2x2 RGGB quad is repeated as a 2x2 block of quads, so the colour pattern stays intact.
+    Output (x, y) reads source (2*(x//4) + x%2, 2*(y//4) + y%2)."""
+    fb = np.asarray(fb)
+    h, w = fb.shape
+    y, x = np.mgrid[0:2 * h, 0:2 * w]
+    return fb[2 * (y // 4) + y % 2, 2 * (x // 4) + x % 2]
+
+
 def write_rom(path):
     tiles, bg, ramp = rom()
     with open(path, "w", newline="\n") as f:
@@ -95,3 +105,4 @@ if __name__ == "__main__":
             rgb = m.rgb565_to_rgb8(m.run(frame(n), m.IspParams())["rgb565"]).astype(np.uint8)
             Image.fromarray(rgb).save(os.path.join(out, f"frame{n}.png"))
         print("images in", os.path.normpath(out))
+

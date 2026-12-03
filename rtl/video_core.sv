@@ -51,7 +51,7 @@ module video_core #(
     logic [8:0]   speed;
     logic [1:0]   enables;
     logic         source;
-    logic         fb_we, frame_ok;
+    logic         fb_we, frame_ok, frame_half, fb_half;
     logic [16:0]  fb_waddr;
     logic [9:0]   fb_wdata;
     logic         lut_we;
@@ -75,11 +75,11 @@ module video_core #(
             gain_r <= GAIN_R_DEFAULT; gain_g <= GAIN_G_DEFAULT; gain_b <= GAIN_B_DEFAULT;
             bl <= BL_DEFAULT;
             for (int i = 0; i < 9; i++) ccm[i] <= CCM_DEFAULT[i];
-            exposure <= 16'd256; speed <= 9'd2; enables <= 2'b11; source <= 1'b0;
+            exposure <= 16'd256; speed <= 9'd2; enables <= 2'b11; source <= 1'b0; fb_half <= 1'b0;
             init_cnt <= '0; lut_we <= 1'b0; ctrl_seen <= 1'b0;
         end else begin
             lut_we <= 1'b0;
-            if (frame_ok) source <= 1'b1;
+            if (frame_ok) begin source <= 1'b1; fb_half <= frame_half; end
             if (init_busy) begin
                 lut_we <= 1'b1; lut_waddr <= init_cnt[9:0]; lut_wdata <= GAMMA_ROM[init_cnt[9:0]];
                 init_cnt <= init_cnt + 1;
@@ -111,7 +111,7 @@ module video_core #(
     uart_tx #(.CLK_HZ(100_000_000), .BAUD(UART_BAUD)) u_utx (.clk, .rst, .valid(t_valid), .ready(t_ready), .data(t_data), .txd(uart_txd));
     frame_loader #(.NPIX(W * H)) u_load (
         .clk, .rst, .rx_valid(u_valid), .rx_data(u_data), .tx_valid(t_valid), .tx_ready(t_ready), .tx_data(t_data),
-        .fb_we, .fb_waddr, .fb_wdata, .frame_ok, .cnt_ok(), .cnt_bad()
+        .fb_we, .fb_waddr, .fb_wdata, .frame_ok, .frame_half, .cnt_ok(), .cnt_bad()
     );
 
     // ---- sensor -> CSI-2 -> ISP ----
@@ -120,7 +120,7 @@ module video_core #(
     pattern_gen u_gen (
         .clk, .rst, .cfg_enable(enables[0] && !init_busy), .cfg_line_period(16'(LINE_PERIOD)),
         .cfg_vblank_lines(8'(VBLANK)), .cfg_speed(speed), .cfg_exposure(exposure),
-        .cfg_source(source), .fb_we, .fb_waddr, .fb_wdata,
+        .cfg_source(source), .cfg_fb_half(fb_half), .fb_we, .fb_waddr, .fb_wdata,
         .m_valid(g_valid), .m_ready(g_ready), .m_data(g_data), .m_sof(g_sof), .m_eol(g_eol),
         .frame_count()
     );
