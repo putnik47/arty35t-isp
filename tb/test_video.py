@@ -196,7 +196,7 @@ async def control_over_ethernet(dut):
     assert u(dut.err_any) == 0
 
 
-UART_BIT_NS = 40          # UART_CPB = 4 in simulation (25 = 4 Mbaud on the board)
+UART_BIT_PS = 83_333      # 12 Mbaud, as on the board: 8.33 clocks per bit (fractional baud generator)
 
 
 def uart_frame(raw, bad_sum=False):
@@ -209,21 +209,22 @@ async def uart_send(dut, payload):
     for b in payload:
         for bit in [0] + [(b >> i) & 1 for i in range(8)] + [1]:
             dut.uart_rxd.value = bit
-            await Timer(UART_BIT_NS, unit="ns")
+            await Timer(UART_BIT_PS, unit="ps")
 
 
 async def uart_recv_byte(dut, timeout_us=2000):
     """One byte from uart_txd (8N1, sampled mid-bit)."""
     t = 0
     while u(dut.uart_txd) == 1:
-        await Timer(UART_BIT_NS // 4, unit="ns")
-        t += UART_BIT_NS // 4
+        await Timer(10, unit="ns")
+        t += 10
         assert t < timeout_us * 1000, "no answer on the UART"
-    await Timer(UART_BIT_NS + UART_BIT_NS // 2, unit="ns")
+    await Timer(UART_BIT_PS * 3 // 2, unit="ps")
     v = 0
     for i in range(8):
         v |= u(dut.uart_txd) << i
-        await Timer(UART_BIT_NS, unit="ns")
+        await Timer(UART_BIT_PS, unit="ps")
+    assert u(dut.uart_txd) == 1, "stop bit"
     return v
 
 
@@ -233,7 +234,7 @@ async def frame_over_uart(dut):
     A frame with a wrong checksum is answered with 'E'."""
     mon = await start(dut)
     raw, _ = frames.make_raw("bars", H, W, 64, noise=2.0)
-    ans = cocotb.start_soon(uart_recv_byte(dut, timeout_us=60000))
+    ans = cocotb.start_soon(uart_recv_byte(dut, timeout_us=200000))
     await uart_send(dut, uart_frame(raw))
     assert await ans == ord("K"), "board did not answer K"
     k_frame = max(mon.frames) if mon.frames else 0
@@ -244,7 +245,7 @@ async def frame_over_uart(dut):
     assert (got == exp).all(), f"frame {n}: {(got != exp).sum()} pixels differ"
     dut._log.info(f"frame {n}: the frame sent over UART came out of the ISP over UDP — all pixels match")
 
-    ans = cocotb.start_soon(uart_recv_byte(dut, timeout_us=60000))
+    ans = cocotb.start_soon(uart_recv_byte(dut, timeout_us=200000))
     await uart_send(dut, uart_frame(raw, bad_sum=True))
     assert await ans == ord("E"), "a bad checksum was not reported"
     dut._log.info("frame with a wrong checksum answered with E")

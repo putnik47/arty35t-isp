@@ -7,14 +7,14 @@
 //   0x0023 source: 0 test scene, 1 frame buffer (set automatically by the first good UART frame)
 //   0x1000..13FF gamma LUT entry (8 bit)
 // After reset the default registers and the default gamma table (1/2.2) are loaded.
-// UART (UART_CPB clocks per bit, 25 = 4 Mbaud): RAW10 frames from the laptop, see frame_loader.sv.
+// UART at UART_BAUD (12 Mbaud, the FT2232H maximum): RAW10 frames from the laptop, see frame_loader.sv.
 // rst is used both by the reset synchronisers of the PHY clock domains (asynchronously) and
 // synchronously in the system domain: intended.
 /* verilator lint_off SYNCASYNCNET */
 module video_core #(
     parameter int LINE_PERIOD = 13333,       // 100 MHz / (30 fps * 250 lines)
     parameter int VBLANK      = 10,
-    parameter int UART_CPB    = 25           // 100 MHz / 25 = 4 Mbaud
+    parameter longint UART_BAUD = 12_000_000 // fractional baud generator, see uart.sv
 ) (
     input  logic        clk,                 // 100 MHz
     input  logic        rst,
@@ -107,8 +107,8 @@ module video_core #(
     // ---- UART: frames from the laptop ----
     logic       u_valid, t_valid, t_ready, u_ferr;
     logic [7:0] u_data, t_data;
-    uart_rx #(.CPB(UART_CPB)) u_urx (.clk, .rst, .rxd(uart_rxd), .valid(u_valid), .data(u_data), .frame_err(u_ferr));
-    uart_tx #(.CPB(UART_CPB)) u_utx (.clk, .rst, .valid(t_valid), .ready(t_ready), .data(t_data), .txd(uart_txd));
+    uart_rx #(.CLK_HZ(100_000_000), .BAUD(UART_BAUD)) u_urx (.clk, .rst, .rxd(uart_rxd), .valid(u_valid), .data(u_data), .frame_err(u_ferr));
+    uart_tx #(.CLK_HZ(100_000_000), .BAUD(UART_BAUD)) u_utx (.clk, .rst, .valid(t_valid), .ready(t_ready), .data(t_data), .txd(uart_txd));
     frame_loader #(.NPIX(W * H)) u_load (
         .clk, .rst, .rx_valid(u_valid), .rx_data(u_data), .tx_valid(t_valid), .tx_ready(t_ready), .tx_data(t_data),
         .fb_we, .fb_waddr, .fb_wdata, .frame_ok, .cnt_ok(), .cnt_bad()

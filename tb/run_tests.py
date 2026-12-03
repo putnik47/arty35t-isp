@@ -32,7 +32,7 @@ def main():
             sources=[os.path.join(RTL, f) for f in srcs],
             hdl_toplevel=top,
             includes=[RTL],
-            parameters={"LINE_PERIOD": 6000, "UART_CPB": 4} if name == "video" else {},
+            parameters={"LINE_PERIOD": 6000} if name == "video" else {},
             build_args=["-Wall", "-Wno-DECLFILENAME", "-Wno-UNUSEDSIGNAL", "-Wno-PINCONNECTEMPTY", "--x-assign", "unique",
                         "--x-initial", "unique"] + (["--trace-fst"] if waves else [])
                        + (["--public-flat-rw"] if "--debug" in sys.argv else []),
