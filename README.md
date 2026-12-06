@@ -111,6 +111,34 @@ python host/send_uart.py --camera                  # laptop, USB to the board (o
 python3 host/viewer.py                             # Linux PC, Ethernet to the board (setup in the file)
 ```
 
+## Portability: Lattice ECP5 and CrossLink-NX
+
+The existing RTL modules, without a single edit, also build with open tools (Yosys with the slang front end, nextpnr)
+for two Lattice families. CrossLink-NX is a family used as a MIPI bridge next to an image sensor; its hard
+D-PHY is not used here, only the protocol layer. These are place-and-route results: nothing was run on a
+Lattice board.
+
+| Core | Device (speed grade) | LUT | FF | Block RAM | Multipliers | Fmax, MHz |
+|---|---|---|---|---|---|---|
+| ISP | Artix-7 XC7A35T (-1L), Vivado | 1589 LUT6 | 3232 | 7 × 18 Kb | 10 | 106 |
+| ISP | ECP5 LFE5U-45F (6 / 8) | 4135 LUT4 | 3545 | 7 × 18 Kb | 10 | 68 / 89 |
+| ISP | CrossLink-NX LIFCL-40 (7 / 9) | 3935 LUT4 | 3398 | 7 × 18 Kb | 10 | 94 / 112 |
+| CSI-2 RX + FIFO + ISP | Artix-7 XC7A35T (-1L), Vivado | 1826 LUT6 | 3591 | 8 × 18 Kb | 10 | 100 |
+| CSI-2 RX + FIFO + ISP | ECP5 LFE5U-45F (6 / 8) | 4760 LUT4 | 3843 | 8 × 18 Kb | 10 | 70 / 90 |
+| CSI-2 RX + FIFO + ISP | CrossLink-NX LIFCL-40 (7 / 9) | 4489 LUT4 | 3696 | 8 × 18 Kb | 10 | 88 / 104 |
+
+- **How measured.** Every core sits in the same shift-register harness (`portable/harness.sv`), which is not
+  counted in the resources. The target is 100 MHz everywhere. Lattice Fmax is the median of 5 placement seeds,
+  for the slowest / fastest speed grade; the Artix value is one Vivado run, 1 / (10 ns − WNS). LUT4 counts
+  are taken after placement, minus the harness, and include carry chains.
+- **100 MHz** is met on Artix-7 and, at the median, on the fastest CrossLink-NX grade (one core drops to 96 MHz on the worst
+  seed). ECP5 does not reach it. The limits are the demosaic's edge detection plus interpolation in one
+  clock (ECP5) and the histogram's read-add-write in one clock (CrossLink-NX).
+- **Line buffers in LUT RAM.** The first Lattice build took about twice the LUTs: slang imports every small array
+  as a memory, which hid the output registers of the block RAMs. The build script turns small arrays back into flip-flops.
+- **Netlist check.** The bit-exact ISP and CSI-2 tests also pass on the netlist written by Yosys
+  (`portable/check_netlist.py`; taken before mapping to LUT, RAM and DSP cells).
+
 ## Verification
 
 - **Reference model** `model/isp_model.py` — integer numpy, one function per stage. It is itself checked
@@ -146,4 +174,6 @@ python model/run_model.py --scene checker          # images + RTL vectors in out
 python tb/run_tests.py [isp|csi2|video]            # RTL tests (Linux/WSL: cocotb, Verilator)
 bash tb/mutation_test.sh                           # testbench mutation check
 vivado -mode batch -source synth_isp.tcl -tclargs csi2_isp_top   # resources and timing
+python3 portable/build_lattice.py                  # ECP5 and CrossLink-NX (OSS CAD Suite)
+vivado -mode batch -source portable/build_artix.tcl -tclargs csi2_rx_isp   # same harness, Artix-7
 ```

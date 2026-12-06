@@ -1,0 +1,7 @@
+# nextpnr-nexus refuses unplaced I/O, so the six harness pins are given sites. No real board is implied.
+ldc_set_location -site {L13} [get_ports clk]
+ldc_set_location -site {G14} [get_ports rst]
+ldc_set_location -site {G15} [get_ports sin]
+ldc_set_location -site {N14} [get_ports sen]
+ldc_set_location -site {M14} [get_ports cap]
+ldc_set_location -site {E17} [get_ports sout]
